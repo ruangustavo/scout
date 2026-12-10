@@ -37,9 +37,9 @@
     },
     "packages/cli": {
       "name": "@ruangus/scout",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "bin": {
-        "scout": "./dist/cli.js",
+        "scout": "dist/cli.js",
       },
       "devDependencies": {
         "@effect/platform-bun": "4.1.4",

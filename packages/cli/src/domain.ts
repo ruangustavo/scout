@@ -1,4 +1,4 @@
-import { Array, Effect, Option, Schema, SchemaTransformation } from "effect";
+import { Array, Effect, Option, Runtime, Schema, SchemaTransformation } from "effect";
 
 export const Sha = Schema.String.pipe(
   Schema.check(Schema.isPattern(/^[0-9a-f]{40}$/)),
@@ -17,11 +17,15 @@ export type Selection = typeof Selection.Type
 
 export class ConflictingSelectors extends Schema.TaggedError<ConflictingSelectors>()("ConflictingSelectors", {
   selectors: Schema.Array(Schema.Literals(["branch", "tag", "commit"]))
-}) {}
+}) {
+  override readonly [Runtime.errorExitCode] = 2
+}
 
 export class InvalidSha extends Schema.TaggedError<InvalidSha>()("InvalidSha", {
   sha: Schema.String
-}) {}
+}) {
+  override readonly [Runtime.errorExitCode] = 2
+}
 
 export const selectionFrom = Effect.fnUntraced(function* (selectors: {
   readonly branch: Option.Option<string>

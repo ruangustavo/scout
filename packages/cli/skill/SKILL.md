@@ -5,7 +5,7 @@ description: Use when reading a library's implementation, explaining behavior it
 
 # Scout
 
-Scout keeps read-only snapshots of GitHub repositories under `~/.scout` (or `$SCOUT_HOME`). Each command prints JSON on stdout; a failure prints a tagged error on stderr and exits 1.
+Scout keeps read-only snapshots of GitHub repositories under `~/.scout` (or `$SCOUT_HOME`). Each command prints JSON on stdout. A failure prints one JSON error on stderr with a stable `_tag`, a `message`, and, when one applies, `next` commands to recover; it exits 2 for an invalid invocation and 1 otherwise.
 
 ## Select
 
