@@ -73,3 +73,15 @@ test("scout remove of a repository that is not cached reports Unchanged", () => 
   expect(result.exitCode).toBe(0)
   expect(decodeJson(RemoveResult, result.stdout)).toEqual(RemoveResult.cases.Unchanged.make({}))
 })
+
+test.each([
+  [["help"], ["--help"]],
+  [["help", "add"], ["add", "--help"]],
+  [["help", "skill", "install"], ["skill", "install", "--help"]]
+])("scout %p prints the same help as scout %p", (helpArgs, flagArgs) => {
+  const result = scout(...helpArgs)
+
+  expect(result.exitCode).toBe(0)
+  expect(result.stderr).toBe("")
+  expect(result.stdout).toBe(scout(...flagArgs).stdout)
+})

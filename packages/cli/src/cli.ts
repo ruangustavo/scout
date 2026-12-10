@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { BunRuntime, BunServices } from "@effect/platform-bun"
-import { Array, Config, Console, Effect, Layer, Predicate, Schema } from "effect"
+import { Array, Config, Console, Effect, Layer, Predicate, Schema, Stdio } from "effect"
 import { Argument, CliOutput, Command, Flag } from "effect/cli"
 import { FetchHttpClient } from "effect/http"
 import { homedir } from "node:os"
@@ -158,8 +158,15 @@ const InvalidInvocationPresenter = CliOutput.layerPresenter({
     Predicate.isTagged(event, "InvalidInvocation") ? Effect.void : CliOutput.defaultPresenter.present(event)
 })
 
-scout.pipe(
-  Command.run({ version: packageJson.version }),
+const helpAsFlag = (args: ReadonlyArray<string>) => {
+  const [first, ...rest] = args
+
+  return first === "help" ? [...rest, "--help"] : args
+}
+
+Stdio.Stdio.use(({ args }) =>
+  Effect.flatMap(args, (given) => Command.runWith(scout, { version: packageJson.version })(helpAsFlag(given)))
+).pipe(
   Effect.catchTag("ShowHelp", (help) => {
     if (!Array.isReadonlyArrayNonEmpty(help.errors)) return Effect.void
 
