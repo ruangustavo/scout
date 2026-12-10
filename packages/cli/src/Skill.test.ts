@@ -59,6 +59,17 @@ test("rewrites an outdated skill", async () => {
   expect(await Bun.file(join(home, ".agents/skills/scout/SKILL.md")).text()).toBe(skillContent)
 })
 
+test("writes through a temporary file no one else can be using", async () => {
+  const home = makeHome()
+
+  mkdirSync(join(home, ".agents/skills/scout/SKILL.md.tmp"), { recursive: true })
+
+  const result = await Effect.runPromise(install(home))
+
+  expect(result._tag).toBe("Installed")
+  expect(await Bun.file(join(home, ".agents/skills/scout/SKILL.md")).text()).toBe(skillContent)
+})
+
 test("leaves something else at the .claude path alone", async () => {
   const home = makeHome()
 

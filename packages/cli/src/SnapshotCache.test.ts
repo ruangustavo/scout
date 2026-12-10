@@ -33,7 +33,7 @@ const makeRoot = () => {
   return root
 }
 
-const makeGitHub = () => {
+const makeGitHub = (bytes = tarball) => {
   const calls = { tarball: 0 }
   const remote = { sha }
 
@@ -45,7 +45,7 @@ const makeGitHub = () => {
       tarball: () => Effect.sync(() => {
         calls.tarball++
 
-        return tarball
+        return bytes
       })
     })
   )
@@ -77,6 +77,34 @@ test("downloads a snapshot of the selected branch", async () => {
   expect(result.snapshot.selection).toEqual(main)
   expect(result.snapshot.sha).toBe(sha)
   expect(await Bun.file(join(result.snapshot.path, "README.md")).text()).toBe("hello from widget")
+})
+
+test("publishes a repository that ships its own .scout.json.tmp", async () => {
+  const root = makeRoot()
+
+  const bytes = await new Bun.Archive({
+    "acme-widget-289a53f/README.md": "hello from widget",
+    "acme-widget-289a53f/.scout.json.tmp/keep": "a file of the repository"
+  }).bytes()
+
+  const result = await Effect.runPromise(add(root, makeGitHub(bytes).layer, Option.some(main)))
+
+  expect(await Bun.file(join(result.snapshot.path, ".scout.json.tmp/keep")).text()).toBe("a file of the repository")
+})
+
+test("keeps every file of the tarball inside the snapshot", async () => {
+  const parent = makeRoot()
+  const root = join(parent, "scout")
+
+  const bytes = await new Bun.Archive({
+    "acme-widget-289a53f/README.md": "hello from widget",
+    "acme-widget-289a53f/../../../../escaped.txt": "outside"
+  }).bytes()
+
+  const result = await Effect.runPromise(add(root, makeGitHub(bytes).layer, Option.some(main)))
+
+  expect(await Bun.file(join(result.snapshot.path, "README.md")).text()).toBe("hello from widget")
+  expect(await Array.fromAsync(new Bun.Glob("**/escaped.txt").scan({ cwd: parent, dot: true }))).toEqual([])
 })
 
 test("selects the default branch when no selection is given", async () => {

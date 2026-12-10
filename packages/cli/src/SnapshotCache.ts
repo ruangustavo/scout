@@ -99,10 +99,10 @@ export class SnapshotCache extends Context.Service<SnapshotCache, {
 
         const writeSnapshot = Effect.fnUntraced(function* (snapshot: Snapshot) {
           const file = path.join(snapshot.path, metadataFile)
-          const temporary = `${file}.tmp`
+          const temporary = `${file}.${crypto.randomUUID()}.tmp`
           const json = yield* Schema.encodeEffect(SnapshotJson)(snapshot).pipe(Effect.mapError(writeFailed(file)))
 
-          yield* fs.writeFileString(temporary, json).pipe(Effect.mapError(writeFailed(temporary)))
+          yield* fs.writeFileString(temporary, json, { flag: "wx" }).pipe(Effect.mapError(writeFailed(temporary)))
           yield* fs.rename(temporary, file).pipe(Effect.mapError(writeFailed(file)))
         })
 
