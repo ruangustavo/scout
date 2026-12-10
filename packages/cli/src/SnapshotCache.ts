@@ -1,5 +1,5 @@
 import { Array, Context, DateTime, Duration, Effect, FileSystem, Layer, Option, Order, Path, Schema } from "effect";
-import { Selection, Snapshot, type Repository, type Sha } from "./domain.ts"
+import { Repository, Selection, Snapshot, type Sha } from "./domain.ts"
 import { readFailed, WriteFailed, writeFailed, type ReadFailed } from "./FileErrors.ts"
 import { GitHub, type RateLimited, type RefNotFound, type RemoteUnavailable, type RepositoryNotFound } from "./GitHub.ts"
 
@@ -17,6 +17,10 @@ export const UpdateResult = Schema.TaggedUnion({
 })
 
 export type UpdateResult = typeof UpdateResult.Type
+
+export class RepositoryNotCached extends Schema.TaggedError<RepositoryNotCached>()("RepositoryNotCached", {
+  repository: Repository
+}) {}
 
 export const branchTtl = Duration.hours(1)
 
@@ -38,7 +42,7 @@ export class SnapshotCache extends Context.Service<SnapshotCache, {
     repository: Repository
   ): Effect.Effect<
     ReadonlyArray<UpdateResult>,
-    RepositoryNotFound | RefNotFound | RateLimited | RemoteUnavailable | ReadFailed | WriteFailed
+    RepositoryNotCached | RepositoryNotFound | RefNotFound | RateLimited | RemoteUnavailable | ReadFailed | WriteFailed
   >
 
   remove(
@@ -213,10 +217,13 @@ export class SnapshotCache extends Context.Service<SnapshotCache, {
 
         const update = Effect.fn("SnapshotCache.update")(function* (repository: Repository) {
           const now = yield* DateTime.now
+          const snapshots = yield* repositorySnapshots(repository)
 
-          const branches = (yield* repositorySnapshots(repository)).filter((snapshot) =>
-            Selection.guards.Branch(snapshot.selection)
-          )
+          if (!Array.isReadonlyArrayNonEmpty(snapshots)) {
+            return yield* new RepositoryNotCached({ repository })
+          }
+
+          const branches = snapshots.filter((snapshot) => Selection.guards.Branch(snapshot.selection))
 
           return yield* Effect.forEach(branches, (snapshot) => refresh(snapshot, now))
         })

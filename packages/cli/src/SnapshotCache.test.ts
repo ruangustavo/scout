@@ -7,7 +7,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Selection, Sha, type Repository } from "./domain.ts"
 import { GitHub, RepositoryNotFound } from "./GitHub.ts"
-import { branchTtl, SnapshotCache } from "./SnapshotCache.ts"
+import { branchTtl, RepositoryNotCached, SnapshotCache } from "./SnapshotCache.ts"
 
 const repository: Repository = { owner: "acme", name: "widget" }
 const sha = Schema.decodeUnknownSync(Sha)("289a53f7b1fc40049219c6e69022db2fb859c356")
@@ -203,6 +203,13 @@ test("never updates tags", async () => {
     })))
 
   expect(results).toEqual([])
+})
+
+test("fails to update a repository that is not cached", async () => {
+  const root = makeRoot()
+  const error = await Effect.runPromise(Effect.flip(withCache(root, makeGitHub().layer, (cache) => cache.update(repository))))
+
+  expect(error).toEqual(new RepositoryNotCached({ repository }))
 })
 
 test("removes one selection or the whole repository", async () => {

@@ -4,6 +4,7 @@ import { ConflictingSelectors, InvalidSha, Selection, type Repository } from "./
 import { ReadFailed, WriteFailed } from "./FileErrors.ts"
 import { RateLimited, RefNotFound, RemoteUnavailable, RepositoryNotFound } from "./GitHub.ts"
 import { SkillConflict } from "./Skill.ts"
+import { RepositoryNotCached } from "./SnapshotCache.ts"
 
 export class InvalidInvocation extends Schema.TaggedError<InvalidInvocation>()("InvalidInvocation", {
   commandPath: Schema.Array(Schema.String),
@@ -22,7 +23,8 @@ export const ScoutError = Schema.Union([
   RemoteUnavailable,
   ReadFailed,
   WriteFailed,
-  SkillConflict
+  SkillConflict,
+  RepositoryNotCached
 ])
 
 export type ScoutError = typeof ScoutError.Type
@@ -70,6 +72,13 @@ const recovery = (error: ScoutError): Recovery =>
     SkillConflict: (conflict) => ({
       message: `Can't link the scout skill. ${conflict.path} already exists.`,
       next: [{ command: "scout skill install", when: `After moving ${conflict.path} away` }]
+    }),
+    RepositoryNotCached: (notCached) => ({
+      message: `Couldn't find ${slug(notCached.repository)} in the cache.`,
+      next: [
+        { command: `scout add https://github.com/${slug(notCached.repository)}` },
+        { command: "scout list", when: "To see what is cached" }
+      ]
     })
   })
 
