@@ -1,5 +1,5 @@
 import { Array, Context, DateTime, Duration, Effect, FileSystem, Layer, Option, Order, Path, Schema } from "effect";
-import { Selection, Snapshot, type Repository, type Sha } from "./domain.ts"
+import { Repository, Selection, Snapshot, type Sha } from "./domain.ts"
 import { readFailed, WriteFailed, writeFailed, type ReadFailed } from "./FileErrors.ts"
 import { GitHub, type RateLimited, type RefNotFound, type RemoteUnavailable, type RepositoryNotFound } from "./GitHub.ts"
 
@@ -17,6 +17,17 @@ export const UpdateResult = Schema.TaggedUnion({
 })
 
 export type UpdateResult = typeof UpdateResult.Type
+
+export const RemoveResult = Schema.TaggedUnion({
+  Removed: { snapshots: Schema.Array(Snapshot) },
+  Unchanged: {}
+})
+
+export type RemoveResult = typeof RemoveResult.Type
+
+export class RepositoryNotCached extends Schema.TaggedError<RepositoryNotCached>()("RepositoryNotCached", {
+  repository: Repository
+}) {}
 
 export const branchTtl = Duration.hours(1)
 
@@ -38,13 +49,13 @@ export class SnapshotCache extends Context.Service<SnapshotCache, {
     repository: Repository
   ): Effect.Effect<
     ReadonlyArray<UpdateResult>,
-    RepositoryNotFound | RefNotFound | RateLimited | RemoteUnavailable | ReadFailed | WriteFailed
+    RepositoryNotCached | RepositoryNotFound | RefNotFound | RateLimited | RemoteUnavailable | ReadFailed | WriteFailed
   >
 
   remove(
     repository: Repository,
     selection: Option.Option<Selection>
-  ): Effect.Effect<ReadonlyArray<Snapshot>, ReadFailed | WriteFailed>
+  ): Effect.Effect<RemoveResult, ReadFailed | WriteFailed>
 }>()("scout/SnapshotCache") {
   static readonly layer = (root: string) =>
     Layer.effect(
@@ -88,10 +99,10 @@ export class SnapshotCache extends Context.Service<SnapshotCache, {
 
         const writeSnapshot = Effect.fnUntraced(function* (snapshot: Snapshot) {
           const file = path.join(snapshot.path, metadataFile)
-          const temporary = `${file}.tmp`
+          const temporary = `${file}.${crypto.randomUUID()}.tmp`
           const json = yield* Schema.encodeEffect(SnapshotJson)(snapshot).pipe(Effect.mapError(writeFailed(file)))
 
-          yield* fs.writeFileString(temporary, json).pipe(Effect.mapError(writeFailed(temporary)))
+          yield* fs.writeFileString(temporary, json, { flag: "wx" }).pipe(Effect.mapError(writeFailed(temporary)))
           yield* fs.rename(temporary, file).pipe(Effect.mapError(writeFailed(file)))
         })
 
@@ -213,10 +224,13 @@ export class SnapshotCache extends Context.Service<SnapshotCache, {
 
         const update = Effect.fn("SnapshotCache.update")(function* (repository: Repository) {
           const now = yield* DateTime.now
+          const snapshots = yield* repositorySnapshots(repository)
 
-          const branches = (yield* repositorySnapshots(repository)).filter((snapshot) =>
-            Selection.guards.Branch(snapshot.selection)
-          )
+          if (!Array.isReadonlyArrayNonEmpty(snapshots)) {
+            return yield* new RepositoryNotCached({ repository })
+          }
+
+          const branches = snapshots.filter((snapshot) => Selection.guards.Branch(snapshot.selection))
 
           return yield* Effect.forEach(branches, (snapshot) => refresh(snapshot, now))
         })
@@ -236,7 +250,9 @@ export class SnapshotCache extends Context.Service<SnapshotCache, {
 
           yield* fs.remove(directory, { recursive: true, force: true }).pipe(Effect.mapError(writeFailed(directory)))
 
-          return removed
+          return Array.isReadonlyArrayNonEmpty(removed)
+            ? RemoveResult.cases.Removed.make({ snapshots: removed })
+            : RemoveResult.cases.Unchanged.make({})
         })
 
         return SnapshotCache.of({ add, list, update, remove })

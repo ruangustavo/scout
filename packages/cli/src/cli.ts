@@ -1,36 +1,26 @@
 #!/usr/bin/env bun
 import { BunRuntime, BunServices } from "@effect/platform-bun"
-import { Config, Console, Effect, Layer, Schema } from "effect"
-import { Argument, Command, Flag } from "effect/cli"
+import { Array, Config, Console, Effect, Layer, Predicate, Schema, Stdio } from "effect"
+import { Argument, CliOutput, Command, Flag } from "effect/cli"
 import { FetchHttpClient } from "effect/http"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import packageJson from "../package.json" with { type: "json" }
-import { ConflictingSelectors, InvalidSha, RepositoryName, RepositoryUrl, selectionFrom, Snapshot } from "./domain.ts"
-import { GitHub, RateLimited, RefNotFound, RemoteUnavailable, RepositoryNotFound } from "./GitHub.ts"
-import { ReadFailed, WriteFailed } from "./FileErrors.ts"
-import { Skill, SkillConflict, SkillInstallResult } from "./Skill.ts"
-import { AddResult, SnapshotCache, UpdateResult } from "./SnapshotCache.ts"
+import { RepositoryName, RepositoryUrl, selectionFrom, Snapshot } from "./domain.ts"
+import { GitHub } from "./GitHub.ts"
+import { InvalidInvocation, printError } from "./ScoutError.ts"
+import { Skill, SkillInstallResult } from "./Skill.ts"
+import { AddResult, RemoveResult, SnapshotCache, UpdateResult } from "./SnapshotCache.ts"
 
-const ScoutError = Schema.Union([
-  ConflictingSelectors,
-  InvalidSha,
-  RepositoryNotFound,
-  RefNotFound,
-  RateLimited,
-  RemoteUnavailable,
-  ReadFailed,
-  WriteFailed,
-  SkillConflict
-])
+const ListResult = Schema.Struct({ snapshots: Schema.Array(Snapshot) })
+
+const UpdateResults = Schema.Struct({ results: Schema.Array(UpdateResult) })
 
 const printJson = <S extends Schema.Top>(schema: S, print: (line: string) => Effect.Effect<void>) => {
   const encode = Schema.toCodecJson(schema).pipe(Schema.fromJsonString, Schema.encodeEffect)
 
   return (value: S["Type"]) => encode(value).pipe(Effect.flatMap(print), Effect.orDie)
 }
-
-const printError = printJson(ScoutError, Console.error)
 
 const selectors = {
   branch: Flag.String("branch").pipe(
@@ -90,7 +80,8 @@ const list = Command.make(
 
     yield* cache.list(query).pipe(
       Effect.tapError(printError),
-      Effect.flatMap(printJson(Schema.Array(Snapshot), Console.log))
+      Effect.map((snapshots) => ({ snapshots })),
+      Effect.flatMap(printJson(ListResult, Console.log))
     )
   })
 ).pipe(
@@ -105,7 +96,8 @@ const update = Command.make(
 
     yield* cache.update(repository).pipe(
       Effect.tapError(printError),
-      Effect.flatMap(printJson(Schema.Array(UpdateResult), Console.log))
+      Effect.map((results) => ({ results })),
+      Effect.flatMap(printJson(UpdateResults, Console.log))
     )
   })
 ).pipe(
@@ -121,7 +113,7 @@ const remove = Command.make(
 
     yield* cache.remove(repository, selection).pipe(
       Effect.tapError(printError),
-      Effect.flatMap(printJson(Schema.Array(Snapshot), Console.log))
+      Effect.flatMap(printJson(RemoveResult, Console.log))
     )
   })
 ).pipe(
@@ -161,9 +153,28 @@ const SnapshotCacheLive = Effect.gen(function* () {
   Layer.provide(FetchHttpClient.layer)
 )
 
-scout.pipe(
-  Command.run({ version: packageJson.version }),
-  Effect.provide(Layer.mergeAll(SnapshotCacheLive, Skill.layer(homedir()))),
+const InvalidInvocationPresenter = CliOutput.layerPresenter({
+  present: (event) =>
+    Predicate.isTagged(event, "InvalidInvocation") ? Effect.void : CliOutput.defaultPresenter.present(event)
+})
+
+const helpAsFlag = (args: ReadonlyArray<string>) => {
+  const [first, ...rest] = args
+
+  return first === "help" ? [...rest, "--help"] : args
+}
+
+Stdio.Stdio.use(({ args }) =>
+  Effect.flatMap(args, (given) => Command.runWith(scout, { version: packageJson.version })(helpAsFlag(given)))
+).pipe(
+  Effect.catchTag("ShowHelp", (help) => {
+    if (!Array.isReadonlyArrayNonEmpty(help.errors)) return Effect.void
+
+    const invalid = new InvalidInvocation({ commandPath: help.commandPath, issues: help.errors })
+
+    return printError(invalid).pipe(Effect.andThen(Effect.fail(invalid)))
+  }),
+  Effect.provide(Layer.mergeAll(SnapshotCacheLive, Skill.layer(homedir()), InvalidInvocationPresenter)),
   Effect.provide(BunServices.layer),
   BunRuntime.runMain({ disableErrorReporting: true })
 )

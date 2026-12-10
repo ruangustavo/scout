@@ -7,7 +7,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Selection, Sha, type Repository } from "./domain.ts"
 import { GitHub, RepositoryNotFound } from "./GitHub.ts"
-import { branchTtl, SnapshotCache } from "./SnapshotCache.ts"
+import { branchTtl, RemoveResult, RepositoryNotCached, SnapshotCache } from "./SnapshotCache.ts"
 
 const repository: Repository = { owner: "acme", name: "widget" }
 const sha = Schema.decodeUnknownSync(Sha)("289a53f7b1fc40049219c6e69022db2fb859c356")
@@ -33,7 +33,7 @@ const makeRoot = () => {
   return root
 }
 
-const makeGitHub = () => {
+const makeGitHub = (bytes = tarball) => {
   const calls = { tarball: 0 }
   const remote = { sha }
 
@@ -45,7 +45,7 @@ const makeGitHub = () => {
       tarball: () => Effect.sync(() => {
         calls.tarball++
 
-        return tarball
+        return bytes
       })
     })
   )
@@ -77,6 +77,34 @@ test("downloads a snapshot of the selected branch", async () => {
   expect(result.snapshot.selection).toEqual(main)
   expect(result.snapshot.sha).toBe(sha)
   expect(await Bun.file(join(result.snapshot.path, "README.md")).text()).toBe("hello from widget")
+})
+
+test("publishes a repository that ships its own .scout.json.tmp", async () => {
+  const root = makeRoot()
+
+  const bytes = await new Bun.Archive({
+    "acme-widget-289a53f/README.md": "hello from widget",
+    "acme-widget-289a53f/.scout.json.tmp/keep": "a file of the repository"
+  }).bytes()
+
+  const result = await Effect.runPromise(add(root, makeGitHub(bytes).layer, Option.some(main)))
+
+  expect(await Bun.file(join(result.snapshot.path, ".scout.json.tmp/keep")).text()).toBe("a file of the repository")
+})
+
+test("keeps every file of the tarball inside the snapshot", async () => {
+  const parent = makeRoot()
+  const root = join(parent, "scout")
+
+  const bytes = await new Bun.Archive({
+    "acme-widget-289a53f/README.md": "hello from widget",
+    "acme-widget-289a53f/../../../../escaped.txt": "outside"
+  }).bytes()
+
+  const result = await Effect.runPromise(add(root, makeGitHub(bytes).layer, Option.some(main)))
+
+  expect(await Bun.file(join(result.snapshot.path, "README.md")).text()).toBe("hello from widget")
+  expect(await Array.fromAsync(new Bun.Glob("**/escaped.txt").scan({ cwd: parent, dot: true }))).toEqual([])
 })
 
 test("selects the default branch when no selection is given", async () => {
@@ -205,6 +233,13 @@ test("never updates tags", async () => {
   expect(results).toEqual([])
 })
 
+test("fails to update a repository that is not cached", async () => {
+  const root = makeRoot()
+  const error = await Effect.runPromise(Effect.flip(withCache(root, makeGitHub().layer, (cache) => cache.update(repository))))
+
+  expect(error).toEqual(new RepositoryNotCached({ repository }))
+})
+
 test("removes one selection or the whole repository", async () => {
   const root = makeRoot()
 
@@ -215,12 +250,14 @@ test("removes one selection or the whole repository", async () => {
       const removedTag = yield* cache.remove(repository, Option.some(v1))
       const afterTag = yield* cache.list(Option.none())
       const removedRest = yield* cache.remove(repository, Option.none())
+      const removedAgain = yield* cache.remove(repository, Option.none())
 
-      return { branch, tag, removedTag, afterTag, removedRest, afterAll: yield* cache.list(Option.none()) }
+      return { branch, tag, removedTag, afterTag, removedRest, removedAgain, afterAll: yield* cache.list(Option.none()) }
     })))
 
-  expect(results.removedTag).toEqual([results.tag.snapshot])
+  expect(results.removedTag).toEqual(RemoveResult.cases.Removed.make({ snapshots: [results.tag.snapshot] }))
   expect(results.afterTag).toEqual([results.branch.snapshot])
-  expect(results.removedRest).toEqual([results.branch.snapshot])
+  expect(results.removedRest).toEqual(RemoveResult.cases.Removed.make({ snapshots: [results.branch.snapshot] }))
+  expect(results.removedAgain).toEqual(RemoveResult.cases.Unchanged.make({}))
   expect(results.afterAll).toEqual([])
 })

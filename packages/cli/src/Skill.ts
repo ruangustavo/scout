@@ -61,10 +61,10 @@ export class Skill extends Context.Service<Skill, {
           const outdated = yield* needsWrite()
 
           if (outdated) {
-            const temporary = `${skillFile}.tmp`
+            const temporary = `${skillFile}.${crypto.randomUUID()}.tmp`
 
             yield* fs.makeDirectory(skillDirectory, { recursive: true }).pipe(Effect.mapError(writeFailed(skillDirectory)))
-            yield* fs.writeFileString(temporary, skillContent).pipe(Effect.mapError(writeFailed(temporary)))
+            yield* fs.writeFileString(temporary, skillContent, { flag: "wx" }).pipe(Effect.mapError(writeFailed(temporary)))
             yield* fs.rename(temporary, skillFile).pipe(Effect.mapError(writeFailed(skillFile)))
           }
 
