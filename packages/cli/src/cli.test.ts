@@ -1,18 +1,26 @@
-import { expect, test } from "bun:test"
+import { afterAll, expect, test } from "bun:test"
 import { Schema } from "effect"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { ConflictingSelectors, InvalidSha } from "./domain.ts"
 import { InvalidInvocation } from "./ScoutError.ts"
+import { RemoveResult } from "./SnapshotCache.ts"
 
 const cli = new URL("./cli.ts", import.meta.url).pathname
 
+const home = mkdtempSync(join(tmpdir(), "scout-cli-"))
+
+afterAll(() => rmSync(home, { recursive: true, force: true }))
+
 const scout = (...args: Array<string>) => {
-  const result = Bun.spawnSync(["bun", cli, ...args])
+  const result = Bun.spawnSync(["bun", cli, ...args], { env: { ...process.env, SCOUT_HOME: home } })
 
   return { exitCode: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() }
 }
 
-const decodeStderr = <S extends Schema.Top & { readonly DecodingServices: never }>(schema: S, stderr: string) =>
-  Schema.decodeUnknownSync(Schema.fromJsonString(Schema.toCodecJson(schema)))(stderr)
+const decodeJson = <S extends Schema.Top & { readonly DecodingServices: never }>(schema: S, output: string) =>
+  Schema.decodeUnknownSync(Schema.fromJsonString(Schema.toCodecJson(schema)))(output)
 
 test.each([
   ["add", "https://github.com/effect-ts/effect"],
@@ -22,7 +30,7 @@ test.each([
 
   expect(result.exitCode).toBe(2)
   expect(result.stdout).toBe("")
-  expect(decodeStderr(InvalidSha, result.stderr)).toEqual(new InvalidSha({ sha: "553c78f" }))
+  expect(decodeJson(InvalidSha, result.stderr)).toEqual(new InvalidSha({ sha: "553c78f" }))
   expect(JSON.parse(result.stderr).message).toBe("Can't select commit 553c78f. --commit needs the full 40-character sha.")
 })
 
@@ -31,7 +39,7 @@ test("scout add with two selectors prints ConflictingSelectors on stderr only", 
 
   expect(result.exitCode).toBe(2)
   expect(result.stdout).toBe("")
-  expect(decodeStderr(ConflictingSelectors, result.stderr)).toEqual(new ConflictingSelectors({ selectors: ["branch", "tag"] }))
+  expect(decodeJson(ConflictingSelectors, result.stderr)).toEqual(new ConflictingSelectors({ selectors: ["branch", "tag"] }))
   expect(JSON.parse(result.stderr).message).toBe("Can't use --branch with --tag. Pass at most one of --branch, --tag, or --commit.")
 })
 
@@ -45,9 +53,23 @@ test.each([
   expect(result.exitCode).toBe(2)
   expect(result.stdout).toBe("")
   expect(result.stderr.trimEnd().split("\n")).toHaveLength(1)
-  expect(decodeStderr(InvalidInvocation, result.stderr).commandPath).toEqual(commandPath)
+  expect(decodeJson(InvalidInvocation, result.stderr).commandPath).toEqual(commandPath)
   expect(JSON.parse(result.stderr)).toMatchObject({
     message: expect.any(String),
     next: [{ command: `${commandPath.join(" ")} --help` }]
   })
+})
+
+test("scout list keys the snapshots by noun", () => {
+  const result = scout("list")
+
+  expect(result.exitCode).toBe(0)
+  expect(JSON.parse(result.stdout)).toEqual({ snapshots: [] })
+})
+
+test("scout remove of a repository that is not cached reports Unchanged", () => {
+  const result = scout("remove", "acme/widget")
+
+  expect(result.exitCode).toBe(0)
+  expect(decodeJson(RemoveResult, result.stdout)).toEqual(RemoveResult.cases.Unchanged.make({}))
 })

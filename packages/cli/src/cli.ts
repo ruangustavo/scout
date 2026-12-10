@@ -10,7 +10,11 @@ import { RepositoryName, RepositoryUrl, selectionFrom, Snapshot } from "./domain
 import { GitHub } from "./GitHub.ts"
 import { InvalidInvocation, printError } from "./ScoutError.ts"
 import { Skill, SkillInstallResult } from "./Skill.ts"
-import { AddResult, SnapshotCache, UpdateResult } from "./SnapshotCache.ts"
+import { AddResult, RemoveResult, SnapshotCache, UpdateResult } from "./SnapshotCache.ts"
+
+const ListResult = Schema.Struct({ snapshots: Schema.Array(Snapshot) })
+
+const UpdateResults = Schema.Struct({ results: Schema.Array(UpdateResult) })
 
 const printJson = <S extends Schema.Top>(schema: S, print: (line: string) => Effect.Effect<void>) => {
   const encode = Schema.toCodecJson(schema).pipe(Schema.fromJsonString, Schema.encodeEffect)
@@ -76,7 +80,8 @@ const list = Command.make(
 
     yield* cache.list(query).pipe(
       Effect.tapError(printError),
-      Effect.flatMap(printJson(Schema.Array(Snapshot), Console.log))
+      Effect.map((snapshots) => ({ snapshots })),
+      Effect.flatMap(printJson(ListResult, Console.log))
     )
   })
 ).pipe(
@@ -91,7 +96,8 @@ const update = Command.make(
 
     yield* cache.update(repository).pipe(
       Effect.tapError(printError),
-      Effect.flatMap(printJson(Schema.Array(UpdateResult), Console.log))
+      Effect.map((results) => ({ results })),
+      Effect.flatMap(printJson(UpdateResults, Console.log))
     )
   })
 ).pipe(
@@ -107,7 +113,7 @@ const remove = Command.make(
 
     yield* cache.remove(repository, selection).pipe(
       Effect.tapError(printError),
-      Effect.flatMap(printJson(Schema.Array(Snapshot), Console.log))
+      Effect.flatMap(printJson(RemoveResult, Console.log))
     )
   })
 ).pipe(

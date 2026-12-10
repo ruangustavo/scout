@@ -7,7 +7,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Selection, Sha, type Repository } from "./domain.ts"
 import { GitHub, RepositoryNotFound } from "./GitHub.ts"
-import { branchTtl, RepositoryNotCached, SnapshotCache } from "./SnapshotCache.ts"
+import { branchTtl, RemoveResult, RepositoryNotCached, SnapshotCache } from "./SnapshotCache.ts"
 
 const repository: Repository = { owner: "acme", name: "widget" }
 const sha = Schema.decodeUnknownSync(Sha)("289a53f7b1fc40049219c6e69022db2fb859c356")
@@ -222,12 +222,14 @@ test("removes one selection or the whole repository", async () => {
       const removedTag = yield* cache.remove(repository, Option.some(v1))
       const afterTag = yield* cache.list(Option.none())
       const removedRest = yield* cache.remove(repository, Option.none())
+      const removedAgain = yield* cache.remove(repository, Option.none())
 
-      return { branch, tag, removedTag, afterTag, removedRest, afterAll: yield* cache.list(Option.none()) }
+      return { branch, tag, removedTag, afterTag, removedRest, removedAgain, afterAll: yield* cache.list(Option.none()) }
     })))
 
-  expect(results.removedTag).toEqual([results.tag.snapshot])
+  expect(results.removedTag).toEqual(RemoveResult.cases.Removed.make({ snapshots: [results.tag.snapshot] }))
   expect(results.afterTag).toEqual([results.branch.snapshot])
-  expect(results.removedRest).toEqual([results.branch.snapshot])
+  expect(results.removedRest).toEqual(RemoveResult.cases.Removed.make({ snapshots: [results.branch.snapshot] }))
+  expect(results.removedAgain).toEqual(RemoveResult.cases.Unchanged.make({}))
   expect(results.afterAll).toEqual([])
 })
