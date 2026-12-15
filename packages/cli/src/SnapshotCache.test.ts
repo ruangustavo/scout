@@ -1,13 +1,14 @@
-import { BunFileSystem, BunPath } from "@effect/platform-bun"
+import { BunServices } from "@effect/platform-bun"
 import { afterEach, expect, test } from "bun:test"
-import { Effect, Layer, Option, Schema } from "effect"
+import { Effect, Layer, Option, Schema, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Selection, Sha, type Repository } from "./domain.ts"
-import { GitHub, RepositoryNotFound } from "./GitHub.ts"
+import { GitHub, RemoteUnavailable, RepositoryNotFound } from "./GitHub.ts"
 import { branchTtl, RemoveResult, RepositoryNotCached, SnapshotCache } from "./SnapshotCache.ts"
+import { makeTarball } from "./TarballFixture.ts"
 
 const repository: Repository = { owner: "acme", name: "widget" }
 const sha = Schema.decodeUnknownSync(Sha)("289a53f7b1fc40049219c6e69022db2fb859c356")
@@ -15,10 +16,8 @@ const main = Selection.cases.Branch.make({ name: "main" })
 const v1 = Selection.cases.Tag.make({ name: "v1" })
 const newerSha = Schema.decodeUnknownSync(Sha)("1b807a063982a2463017d055ef6fc36240222217")
 
-const tarball = await new Bun.Archive(
-  { "acme-widget-289a53f/README.md": "hello from widget" },
-  { compress: "gzip" }
-).bytes()
+const readme = { "acme-widget/README.md": "hello from widget" }
+const tarball = (commit: string, files: Record<string, string> = readme) => Stream.make(makeTarball(commit, files))
 
 const roots: Array<string> = []
 
@@ -33,20 +32,32 @@ const makeRoot = () => {
   return root
 }
 
-const makeGitHub = (bytes = tarball) => {
-  const calls = { tarball: 0 }
+const makeGitHub = (options: { readonly public?: boolean; readonly files?: Record<string, string> } = {}) => {
+  const calls = { locate: 0, tarball: 0 }
   const remote = { sha }
 
   const layer = Layer.succeed(
     GitHub,
     GitHub.of({
-      defaultBranch: () => Effect.succeed("main"),
-      resolve: () => Effect.sync(() => remote.sha),
-      tarball: () => Effect.sync(() => {
+      locate: (repository, selection) => Effect.sync(() => {
+        calls.locate++
+
+        return { repository, selection: Option.getOrElse(selection, () => main), url: "https://codeload.example/widget" }
+      }),
+      defaultBranch: () => Effect.succeed(main),
+      download: () => Effect.sync(() => {
         calls.tarball++
 
-        return bytes
-      })
+        return tarball(remote.sha, options.files)
+      }),
+      downloadPublic: () => options.public ?? true
+        ? Effect.sync(() => {
+          calls.tarball++
+
+          return tarball(remote.sha, options.files)
+        })
+        : Effect.fail(new RemoteUnavailable({ cause: "private" })),
+      resolve: () => Effect.sync(() => remote.sha)
     })
   )
 
@@ -62,7 +73,7 @@ const withCache = <A, E>(
     return yield* use(yield* SnapshotCache)
   }).pipe(
     Effect.provide(SnapshotCache.layer(root)),
-    Effect.provide(Layer.mergeAll(github, BunFileSystem.layer, BunPath.layer)),
+    Effect.provide(Layer.mergeAll(github, BunServices.layer)),
     Effect.provide(TestClock.layer())
   )
 
@@ -82,29 +93,50 @@ test("downloads a snapshot of the selected branch", async () => {
 test("publishes a repository that ships its own .scout.json.tmp", async () => {
   const root = makeRoot()
 
-  const bytes = await new Bun.Archive({
+  const files = {
     "acme-widget-289a53f/README.md": "hello from widget",
     "acme-widget-289a53f/.scout.json.tmp/keep": "a file of the repository"
-  }).bytes()
+  }
 
-  const result = await Effect.runPromise(add(root, makeGitHub(bytes).layer, Option.some(main)))
+  const result = await Effect.runPromise(add(root, makeGitHub({ files }).layer, Option.some(main)))
 
   expect(await Bun.file(join(result.snapshot.path, ".scout.json.tmp/keep")).text()).toBe("a file of the repository")
 })
 
-test("keeps every file of the tarball inside the snapshot", async () => {
+test("refuses a tarball with an entry outside the snapshot", async () => {
   const parent = makeRoot()
   const root = join(parent, "scout")
 
-  const bytes = await new Bun.Archive({
+  const files = {
     "acme-widget-289a53f/README.md": "hello from widget",
     "acme-widget-289a53f/../../../../escaped.txt": "outside"
-  }).bytes()
+  }
 
-  const result = await Effect.runPromise(add(root, makeGitHub(bytes).layer, Option.some(main)))
+  const error = await Effect.runPromise(Effect.flip(add(root, makeGitHub({ files }).layer, Option.some(main))))
 
-  expect(await Bun.file(join(result.snapshot.path, "README.md")).text()).toBe("hello from widget")
+  expect(error._tag).toBe("WriteFailed")
   expect(await Array.fromAsync(new Bun.Glob("**/escaped.txt").scan({ cwd: parent, dot: true }))).toEqual([])
+})
+
+test("skips the GitHub API when the public archive is available", async () => {
+  const root = makeRoot()
+  const github = makeGitHub()
+
+  await Effect.runPromise(add(root, github.layer, Option.some(main)))
+  await Effect.runPromise(add(root, github.layer, Option.some(v1)))
+  await Effect.runPromise(add(root, github.layer, Option.none()))
+
+  expect(github.calls.locate).toBe(0)
+})
+
+test("downloads through the located archive when the public one is unavailable", async () => {
+  const root = makeRoot()
+  const github = makeGitHub({ public: false })
+  const result = await Effect.runPromise(add(root, github.layer, Option.some(main)))
+
+  expect(result._tag).toBe("Downloaded")
+  expect(await Bun.file(join(result.snapshot.path, "README.md")).text()).toBe("hello from widget")
+  expect(github.calls).toEqual({ locate: 1, tarball: 1 })
 })
 
 test("selects the default branch when no selection is given", async () => {
@@ -122,7 +154,30 @@ test("keeps an existing snapshot instead of downloading again", async () => {
 
   expect(second._tag).toBe("AlreadyCached")
   expect(second.snapshot).toEqual(first.snapshot)
-  expect(github.calls.tarball).toBe(1)
+  expect(github.calls).toEqual({ locate: 0, tarball: 1 })
+})
+
+test("answers from the cache without the network once the default branch is known", async () => {
+  const root = makeRoot()
+  const github = makeGitHub()
+  const first = await Effect.runPromise(add(root, github.layer, Option.none()))
+  const second = await Effect.runPromise(add(root, github.layer, Option.none()))
+
+  expect(second._tag).toBe("AlreadyCached")
+  expect(second.snapshot).toEqual(first.snapshot)
+  expect(github.calls).toEqual({ locate: 0, tarball: 1 })
+})
+
+test("finds a cached default branch that was added by name", async () => {
+  const root = makeRoot()
+  const github = makeGitHub()
+  const first = await Effect.runPromise(add(root, github.layer, Option.some(main)))
+  const second = await Effect.runPromise(add(root, github.layer, Option.none()))
+  const listed = await Effect.runPromise(withCache(root, github.layer, (cache) => cache.list(Option.none())))
+
+  expect(second._tag).toBe("AlreadyCached")
+  expect(second.snapshot).toEqual(first.snapshot)
+  expect(listed).toEqual([first.snapshot])
 })
 
 test("lets GitHub errors through", async () => {
@@ -131,9 +186,11 @@ test("lets GitHub errors through", async () => {
   const github = Layer.succeed(
     GitHub,
     GitHub.of({
+      locate: () => Effect.fail(new RepositoryNotFound({ repository })),
       defaultBranch: () => Effect.fail(new RepositoryNotFound({ repository })),
-      resolve: () => Effect.fail(new RepositoryNotFound({ repository })),
-      tarball: () => Effect.succeed(tarball)
+      download: () => Effect.succeed(tarball(sha)),
+      downloadPublic: () => Effect.succeed(tarball(sha)),
+      resolve: () => Effect.fail(new RepositoryNotFound({ repository }))
     })
   )
 
