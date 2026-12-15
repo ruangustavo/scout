@@ -1,6 +1,8 @@
-import { Array, Context, DateTime, Duration, Effect, FileSystem, Layer, Option, Order, Path, Schema } from "effect";
+import { Array, Context, DateTime, Duration, Effect, Fiber, FileSystem, Layer, Option, Order, Path, Schema, Stream } from "effect";
 import { Repository, Selection, Snapshot, type Sha } from "./domain.ts"
 import { readFailed, WriteFailed, writeFailed, type ReadFailed } from "./FileErrors.ts"
+import { extract } from "./Tarball.ts"
+import { ChildProcessSpawner } from "effect/process"
 import { GitHub, type RateLimited, type RefNotFound, type RemoteUnavailable, type RepositoryNotFound } from "./GitHub.ts"
 
 export const AddResult = Schema.TaggedUnion({
@@ -33,6 +35,7 @@ export const branchTtl = Duration.hours(1)
 
 const SnapshotJson = Schema.fromJsonString(Schema.toCodecJson(Snapshot))
 const metadataFile = ".scout.json"
+const defaultBranchFile = ".default-branch"
 
 export class SnapshotCache extends Context.Service<SnapshotCache, {
   add(
@@ -64,6 +67,7 @@ export class SnapshotCache extends Context.Service<SnapshotCache, {
         const github = yield* GitHub
         const fs = yield* FileSystem.FileSystem
         const path = yield* Path.Path
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
 
         const host = path.join(root, "github.com")
 
@@ -79,15 +83,12 @@ export class SnapshotCache extends Context.Service<SnapshotCache, {
             })
           )
 
-        const entries = Effect.fnUntraced(function* (directory: string) {
-          const exists = yield* fs.exists(directory).pipe(Effect.mapError(readFailed(directory)))
-
-          if (!exists) return []
-
-          const names = yield* fs.readDirectory(directory).pipe(Effect.mapError(readFailed(directory)))
-
-          return Array.sort(names.filter((name) => !name.startsWith(".")), Order.String)
-        })
+        const entries = (directory: string) =>
+          fs.readDirectory(directory).pipe(
+            Effect.map((names) => Array.sort(names.filter((name) => !name.startsWith(".")), Order.String)),
+            Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed([])),
+            Effect.mapError(readFailed(directory))
+          )
 
         const readSnapshot = Effect.fnUntraced(function* (directory: string) {
           const file = path.join(directory, metadataFile)
@@ -130,9 +131,30 @@ export class SnapshotCache extends Context.Service<SnapshotCache, {
           return snapshots
         })
 
-        const publish = Effect.fnUntraced(function* (repository: Repository, selection: Selection, sha: Sha) {
-          const bytes = yield* github.tarball(repository, sha)
-          const target = path.join(selectionDirectory(repository, selection), sha)
+        const defaultBranchPath = (repository: Repository) => path.join(repositoryDirectory(repository), defaultBranchFile)
+
+        const readDefaultBranch = (repository: Repository) => {
+          const file = defaultBranchPath(repository)
+
+          return fs.readFileString(file).pipe(
+            Effect.map((name) => Option.some<Selection>(Selection.cases.Branch.make({ name }))),
+            Effect.catchReason("PlatformError", "NotFound", () => Effect.succeedNone),
+            Effect.mapError(readFailed(file))
+          )
+        }
+
+        const writeDefaultBranch = Effect.fnUntraced(function* (repository: Repository, selection: Selection) {
+          if (!Selection.guards.Branch(selection)) return
+
+          const file = defaultBranchPath(repository)
+
+          yield* fs.makeDirectory(path.dirname(file), { recursive: true }).pipe(Effect.mapError(writeFailed(file)))
+          yield* fs.writeFileString(file, selection.name).pipe(Effect.mapError(writeFailed(file)))
+        })
+
+        const extractInto = Effect.fnUntraced(function* <E>(
+          download: Effect.Effect<Stream.Stream<Uint8Array, RemoteUnavailable>, E>
+        ) {
           const staging = path.join(root, ".staging")
 
           yield* fs.makeDirectory(staging, { recursive: true }).pipe(Effect.mapError(writeFailed(staging)))
@@ -141,11 +163,19 @@ export class SnapshotCache extends Context.Service<SnapshotCache, {
             Effect.mapError(writeFailed(staging))
           )
 
-          yield* Effect.tryPromise({
-            try: () => new Bun.Archive(bytes).extract(temporary),
-            catch: writeFailed(temporary)
-          })
+          const sha = yield* extract(yield* download, temporary).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)
+          )
 
+          return { temporary, sha }
+        })
+
+        const publish = Effect.fnUntraced(function* (
+          repository: Repository,
+          selection: Selection,
+          { temporary, sha }: { readonly temporary: string; readonly sha: Sha }
+        ) {
+          const target = path.join(selectionDirectory(repository, selection), sha)
           const [extracted] = yield* fs.readDirectory(temporary).pipe(Effect.mapError(readFailed(temporary)))
 
           if (extracted === undefined) {
@@ -160,7 +190,7 @@ export class SnapshotCache extends Context.Service<SnapshotCache, {
           yield* fs.rename(content, target).pipe(Effect.mapError(writeFailed(target)))
 
           return { ...snapshot, path: target }
-        }, Effect.scoped)
+        })
 
         const refresh = Effect.fnUntraced(function* (snapshot: Snapshot, now: DateTime.Utc) {
           if (DateTime.isLessThan(now, DateTime.addDuration(snapshot.fetchedAt, branchTtl))) {
@@ -177,30 +207,43 @@ export class SnapshotCache extends Context.Service<SnapshotCache, {
             return UpdateResult.cases.Unchanged.make({ snapshot: refreshed })
           }
 
-          const published = yield* publish(snapshot.repository, snapshot.selection, sha)
+          const archive = yield* github.locate(snapshot.repository, Option.some(snapshot.selection))
+          const published = yield* publish(snapshot.repository, snapshot.selection, yield* extractInto(github.download(archive)))
 
           return UpdateResult.cases.Updated.make({ snapshot: published })
-        })
+        }, Effect.scoped)
 
         const add = Effect.fn("SnapshotCache.add")(function* (
           repository: Repository,
           selection: Option.Option<Selection>
         ) {
-          const selected: Selection = Option.isSome(selection)
-            ? selection.value
-            : Selection.cases.Branch.make({ name: yield* github.defaultBranch(repository) })
+          const known = Option.isSome(selection) ? selection : yield* readDefaultBranch(repository)
 
-          const cached = yield* newest(selectionDirectory(repository, selected))
+          if (Option.isSome(known)) {
+            const cached = yield* newest(selectionDirectory(repository, known.value))
 
-          if (Option.isSome(cached)) {
-            return AddResult.cases.AlreadyCached.make({ snapshot: cached.value })
+            if (Option.isSome(cached)) return AddResult.cases.AlreadyCached.make({ snapshot: cached.value })
           }
 
-          const sha = yield* github.resolve(repository, selected)
-          const snapshot = yield* publish(repository, selected, sha)
+          const publicExtraction = yield* Effect.forkScoped(extractInto(github.downloadPublic(repository, selection)))
+          const selected = Option.isSome(selection) ? selection.value : yield* github.defaultBranch(repository)
+
+          if (Option.isNone(selection)) {
+            yield* writeDefaultBranch(repository, selected)
+
+            const cached = yield* newest(selectionDirectory(repository, selected))
+
+            if (Option.isSome(cached)) return AddResult.cases.AlreadyCached.make({ snapshot: cached.value })
+          }
+
+          const extraction = yield* Fiber.join(publicExtraction).pipe(
+            Effect.catch(() => extractInto(github.locate(repository, Option.some(selected)).pipe(Effect.flatMap(github.download))))
+          )
+
+          const snapshot = yield* publish(repository, selected, extraction)
 
           return AddResult.cases.Downloaded.make({ snapshot })
-        })
+        }, Effect.scoped)
 
         const list = Effect.fn("SnapshotCache.list")(function* (query: Option.Option<string>) {
           const matches = (repository: Repository) =>
@@ -232,7 +275,7 @@ export class SnapshotCache extends Context.Service<SnapshotCache, {
 
           const branches = snapshots.filter((snapshot) => Selection.guards.Branch(snapshot.selection))
 
-          return yield* Effect.forEach(branches, (snapshot) => refresh(snapshot, now))
+          return yield* Effect.forEach(branches, (snapshot) => refresh(snapshot, now), { concurrency: "unbounded" })
         })
 
         const remove = Effect.fn("SnapshotCache.remove")(function* (

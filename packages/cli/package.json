@@ -22,7 +22,7 @@
     "access": "public"
   },
   "scripts": {
-    "build": "bun build src/cli.ts --target bun --outfile dist/cli.js",
+    "build": "rm -rf dist && bun build.ts",
     "prepack": "bun run build && cp ../../README.md ../../LICENSE .",
     "postpack": "rm README.md LICENSE",
     "typecheck": "bun check",
